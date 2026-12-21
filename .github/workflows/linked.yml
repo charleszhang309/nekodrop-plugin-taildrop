@@ -1,0 +1,22 @@
+name: Taildrop linked devices
+on:
+  push:
+    branches: [codex/linked-devices]
+permissions:
+  contents: read
+jobs:
+  plugin:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/taildrop -run TestPeerDiscoverySendAndCancel
+      - run: go build -trimpath -o nekodrop-taildrop.exe ./cmd/nekodrop-taildrop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taildrop
+          path: |
+            nekodrop-taildrop.exe
+            plugin.json
