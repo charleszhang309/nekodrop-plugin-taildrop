@@ -15,8 +15,9 @@ jobs:
       - run: go test -v -count=10 ./internal/taildrop -run TestPeerStateTransitions
       - run: go test -v ./... -skip TestRealTSNetInitAndShutdownSmoke
       - if: always()
-      - run: go build -trimpath -o nekodrop-taildrop.exe ./cmd/nekodrop-taildrop
-      - uses: actions/upload-artifact@v4
+        run: go build -trimpath -o nekodrop-taildrop.exe ./cmd/nekodrop-taildrop
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: taildrop
           path: |
