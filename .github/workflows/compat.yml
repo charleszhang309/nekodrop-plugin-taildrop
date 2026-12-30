@@ -1,0 +1,71 @@
+name: Taildrop peer event compatibility
+on:
+  push:
+    branches: [ci/taildrop-host-compat]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [f1eb0090fb7987bf59482dd135b1b550ffd6ba40, 0a54b79dc2764a3cf478c119211d34d3601bbe8d]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Capture JSON from simulated plugin transitions
+        shell: pwsh
+        run: |
+          $env:CAPTURE = "$pwd/events.jsonl"
+          $f = 'internal/taildrop/service_test.go'
+          $s = (Get-Content -Raw $f).Replace('var got map[string]string', 'f, err := os.OpenFile(os.Getenv("CAPTURE"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+            if err != nil { t.Fatal(err) }
+            if _, err := f.Write(out.Bytes()); err != nil { t.Fatal(err) }
+            f.Close()
+            var got map[string]string')
+          Set-Content $f $s
+          go test -v ./internal/taildrop -run '^TestPeerStateTransitions$' -count=1
+          if ($LASTEXITCODE) { exit 1 }
+          Get-Content events.jsonl
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: zheznanohana/nekodrop
+          ref: ${{ matrix.revision }}
+          path: host
+      - name: Replay plugin events through the Rust host bridge
+        shell: pwsh
+        run: |
+          $dir = 'host/rust/crates/nekodrop-core/src'
+          Copy-Item plugin.json,events.jsonl -Destination $dir
+          @"
+          #[test]
+          fn replay_taildrop_transitions() {
+              let manifest = PluginManifest::parse(include_str!("plugin.json"), false).unwrap();
+              let engine = PluginBridgeEngine::new(manifest, std::path::PathBuf::from("."));
+              let mut count = 0;
+              for line in include_str!("events.jsonl").lines() {
+                  let msg: serde_json::Value = serde_json::from_str(line).unwrap();
+                  match engine.process_incoming(&msg, std::time::Instant::now()) {
+                      IncomingDecision::ForwardEvent(v) => {
+                          assert_eq!(v["id"], "plugin:io.github.zheznanohana.taildrop:remote");
+                          for field in ["event","name","model","presence","stableScope"] {
+                              assert_eq!(v.get(field), msg.get(field));
+                          }
+                      },
+                      _ => panic!("dropped {line}"),
+                  }
+                  count += 1;
+              }
+              assert_eq!(count, 10);
+          }
+          "@ | Add-Content "$dir/plugin_host.rs"
+          cargo test --locked --manifest-path host/rust/Cargo.toml -p nekodrop-core replay_taildrop_transitions
