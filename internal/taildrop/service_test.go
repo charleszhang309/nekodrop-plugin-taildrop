@@ -1,11 +1,12 @@
 package taildrop
 
 import (
-	"fmt"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -447,6 +448,76 @@ afterClosedWait:
 		"ok":  true,
 	})
 }
+
+func TestPeerStateTransitions(t *testing.T) {
+	// Drive refreshes synchronously without starting the polling loop or UI.
+	var out bytes.Buffer
+	redactor := npp.NewSecretRedactor()
+	logger := npp.NewLogger(io.Discard, redactor)
+	bridge := npp.NewBridge(strings.NewReader(""), &out, logger)
+	svc := NewService(Options{SaveFolder: t.TempDir()}, bridge, logger, redactor, nil)
+	mc := newMockClient()
+	k := key.NewNode().Public()
+	node := &tailcfg.Node{Key: k, StableID: "remote", Name: "mac.tailnet.ts.net."}
+	mc.targets = []apitype.FileTarget{{Node: node}}
+	peer := &ipnstate.PeerStatus{ID: node.StableID, PublicKey: k, Online: true}
+	mc.status.Peer[k] = peer
+	mc.status.Self = &ipnstate.PeerStatus{ID: "local-a"}
+	scopeA := fmt.Sprintf("%x", sha256.Sum256([]byte("local-a")))
+	scopeB := fmt.Sprintf("%x", sha256.Sum256([]byte("local-b")))
+
+	check := func(showOffline bool, event, presence, scope string) {
+		t.Helper()
+		out.Reset()
+		svc.refreshPeers(context.Background(), mc, Config{ShowOffline: showOffline})
+		if event == "" {
+			if out.Len() != 0 {
+				t.Fatalf("unexpected duplicate event: %s", out.String())
+			}
+			return
+		}
+		var got map[string]string
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatalf("expected one %s event, got %q: %v", event, out.String(), err)
+		}
+		value, present := got["stableScope"]
+		if got["event"] != event || got["id"] != "remote" || got["presence"] != presence ||
+			value != scope || present != (scope != "") {
+			t.Fatalf("want %s presence=%q scope=%q, got %v", event, presence, scope, got)
+		}
+	}
+
+	check(true, "peer", "online", scopeA)
+	check(true, "", "", "")
+	peer.Online = false
+	check(true, "peer", "offline", scopeA)
+	check(true, "", "", "")
+	check(false, "peer_gone", "", "")
+	check(false, "", "", "")
+	check(true, "peer", "offline", scopeA)
+	peer.Online = true
+	check(true, "peer", "online", scopeA)
+
+	// A scope change alone must invalidate the cached snapshot.
+	mc.status.Self.ID = "local-b"
+	check(true, "peer", "online", scopeB)
+	mc.status.Self = nil
+	check(true, "peer", "online", "")
+	check(true, "", "", "")
+
+	// Prefer status over the target hint, then fall back to unknown.
+	offline := false
+	node.Online = &offline
+	check(true, "", "", "")
+	delete(mc.status.Peer, k)
+	check(true, "peer", "offline", "")
+	node.Online = nil
+	check(true, "peer", "unknown", "")
+	check(false, "", "", "")
+	mc.targets = nil
+	check(false, "peer_gone", "", "")
+}
+
 
 func TestPeerDiscoverySendAndCancel(t *testing.T) {
 	mc := newMockClient()
